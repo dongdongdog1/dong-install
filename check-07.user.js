@@ -1,0 +1,257 @@
+// ==UserScript==
+// @name         Local Check 07
+// @namespace    sg-local-diagnostics
+// @version      0.0.7
+// @description  Local numeric check
+// @match        https://summon-gorge.github.io/*
+// @run-at       document-start
+// @grant        none
+// @noframes
+// ==/UserScript==
+(() => {
+ 'use strict';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.0.7';
+ if(W.top!==W.self || location.origin!==origin) return;
+ const marker=Symbol.for('sg.startup.observer.007');
+ if(Object.prototype.hasOwnProperty.call(W,marker))return;
+ try{Object.defineProperty(W,marker,{value:true,configurable:true});}catch{return;}
+ const WA=W.WebAssembly, started=Date.now(), hooks=[], counts={calls:0,resolved:0,rejected:0,matches:0}, reportEvents=[];
+ let state='not armed', memory=null, timeout=null, capturedBytes=null, lastBytes=null;
+ const record=(event)=>{if(reportEvents.length<20)reportEvents.push({elapsedMs:Date.now()-started,event});};
+ const own=(o,k)=>{try{const d=Object.getOwnPropertyDescriptor(o,k);return d&&'value' in d?d.value:undefined;}catch{return undefined;}};
+ const bytes=()=>{try{return memory?.buffer.byteLength??null;}catch{return null;}};
+ function phase(){
+   const cover=D.getElementById('cover');
+   return {readyState:D.readyState,coverHidden:cover?Boolean(cover.hidden):null,nativeTelemetry:typeof own(W,'__stat')==='string',godotVisible:typeof own(W,'Godot')==='function',engineVisible:typeof own(W,'Engine')==='function'};
+ }
+ const injection=phase();
+ function restore(reason){
+   const errors=[];
+   for(const h of hooks){
+     try{
+       const current=Object.getOwnPropertyDescriptor(WA,h.name);
+       if(current?.value===h.wrapper) Object.defineProperty(WA,h.name,h.desc);
+       else errors.push(h.name+': changed elsewhere; not overwritten');
+     }catch{errors.push(h.name+': restore failed');}
+   }
+   if(timeout!==null){clearTimeout(timeout);timeout=null;}
+   state=reason+(errors.length?' (restore warning)':'');
+   for(const e of errors)record(e);
+   record(state);
+ }
+ function observe(result){
+   try{
+     if(state!=='armed')return;
+     counts.resolved++;
+     const instance=result instanceof WA.Instance?result:own(result,'instance');
+     if(!(instance instanceof WA.Instance))return;
+     const ex=instance.exports;
+     // Match only the observed Godot/Emscripten export shape from build 34280891.
+     const m=own(ex,'xf'), table=own(ex,'Gf'), runtime=own(ex,'yf'), stack=own(ex,'Lf');
+     if(!(m instanceof WA.Memory)||!(table instanceof WA.Table)||typeof runtime!=='function'||typeof stack!=='function')return;
+     counts.matches++;memory=m;capturedBytes=bytes();lastBytes=capturedBytes;
+     record('matching native instance observed');
+     restore('captured; original functions restored');
+   }catch{record('observation unavailable');}
+ }
+ function arm(){
+   if(!WA){state='WebAssembly unavailable; untouched';record(state);return;}
+   if(injection.nativeTelemetry||injection.coverHidden===true||(injection.readyState!=='loading'&&injection.coverHidden!==false)){
+     state='game already running or loading phase unknown; untouched';record(state);return;
+   }
+   const methods=['instantiate','instantiateStreaming'];
+   try{
+     for(const name of methods){
+       const desc=Object.getOwnPropertyDescriptor(WA,name);
+       if(!desc || typeof desc.value!=='function')continue;
+       if(!desc.configurable&&!desc.writable)throw new Error('not replaceable');
+       const original=desc.value;
+       const wrapper=function(...args){
+         // Pass exact arguments and receiver; return the original Promise unchanged.
+         if(state==='armed')counts.calls++;
+         const result=Reflect.apply(original,this,args);
+         try{if(state==='armed')Promise.prototype.then.call(result,observe,()=>{if(state==='armed')counts.rejected++;});}catch{}
+         return result;
+       };
+       Object.defineProperty(WA,name,{...desc,value:wrapper});
+       hooks.push({name,desc,wrapper});
+     }
+     if(!hooks.length){state='no native methods found';record(state);return;}
+     state='armed';record('one-time observation armed');
+     timeout=setTimeout(()=>{if(state==='armed')restore('timeout; original functions restored');},300000);
+   }catch{restore('arm failed; originals restored');}
+ }
+ arm();
+ // Local comparisons only. No contents are copied, logged, returned, or modified.
+ const VERIFIED_BUILDS=new Set(['34280891','14120d9a']);
+ const TYPES=['i32','i64','f32','f64'], CAP=120000, MAX_BYTES=256*1024*1024, WORDS_PER_SLICE=131072;
+ const empty=()=>({i32:[],i64:[],f32:[],f64:[]});
+ let candidates=null, sessionBuffer=null, scan=null, history=[], scanStatus='尚未比對', ui=null, previousLayouts=[];
+ const count=(c)=>Object.fromEntries(TYPES.map(k=>[k,c?.[k].length??0]));
+ const currentBuffer=()=>{try{return memory?.buffer??null;}catch{return null;}};
+ // Validate a local data structure with several independent type/value anchors.
+ // No inferred locations or raw memory contents are exported.
+ function checkLayouts(job){
+   const d=new DataView(job.buffer),result=[], diagnostics=[];
+   const groups={near:[[-10,2],[-9,2],[-8,2],[-7,2],[-6,27],[-5,2],[-4,27],[-3,4],[-2,3],[0,2],[1,28],[2,27],[3,27],[4,27]],debug:[[118,1],[119,2],[120,2],[121,1],[122,1],[123,1],[124,1],[125,2],[126,27]]};
+   const stat=(stride,offset)=>({stride,payloadOffset:offset,probes:0,goldTyped:0,goldAndLevel:0,nearFull:0,debugFull:0,boolFull:0,bestNear:0,bestDebug:0,bestDefaults:0,nearLevelOffsets:[]});
+   if(job.out.i64.length>512){previousLayouts=[];return {matches:0,strides:{24:0,40:0},sameAsPrevious:null,diagnostics:[],skip:'narrow integer candidates below 512'};}
+   for(const stride of [24,40])for(const payloadOffset of [8,4,16]){
+     const summary=stat(stride,payloadOffset),levelOffsets=new Set();
+     for(const word of job.out.i64){
+       const goldData=word*4,tag=i=>goldData-payloadOffset+i*stride,field=i=>goldData+i*stride;
+       if(tag(-18)<0||field(126)+8>d.byteLength)continue;
+       summary.probes++;
+       if(d.getUint32(tag(0),true)!==2||d.getInt32(goldData,true)!==job.value||d.getInt32(goldData+4,true)!==0)continue;
+       summary.goldTyped++;
+       const levelAt=i=>d.getUint32(tag(i),true)===2&&d.getInt32(field(i),true)===job.level&&d.getInt32(field(i)+4,true)===0;
+       const levelMatches=levelAt(-10);
+       if(levelMatches)summary.goldAndLevel++;
+       for(let i=-18;i<=-4;i++)if(levelAt(i))levelOffsets.add(i);
+       const near=groups.near.filter(([idx,type])=>d.getUint32(tag(idx),true)===type).length;
+       const debug=groups.debug.filter(([idx,type])=>d.getUint32(tag(idx),true)===type).length;
+       const defaults=[118,121,122,123,124].filter(i=>d.getUint32(tag(i),true)===1&&d.getUint8(field(i))===(i===124?1:0)).length;
+       summary.bestNear=Math.max(summary.bestNear,near);
+       summary.bestDebug=Math.max(summary.bestDebug,debug);
+       summary.bestDefaults=Math.max(summary.bestDefaults,defaults);
+       if(near===groups.near.length)summary.nearFull++;
+       if(debug===groups.debug.length)summary.debugFull++;
+       if(defaults===5)summary.boolFull++;
+       // Only the previously defined full check can count as a structure match.
+       // Alternative payload alignment is diagnostic, not authorization to write.
+       if(payloadOffset===8&&levelMatches&&near===groups.near.length&&debug===groups.debug.length&&defaults===5)
+         result.push({goldData,stride});
+     }
+     summary.nearLevelOffsets=[...levelOffsets].sort((a,b)=>a-b);
+     diagnostics.push(summary);
+   }
+   const overlap=result.filter(x=>previousLayouts.some(y=>x.goldData===y.goldData&&x.stride===y.stride)).length;
+   previousLayouts=result;
+   return {matches:result.length,strides:Object.fromEntries([24,40].map(k=>[k,result.filter(x=>x.stride===k).length])),sameAsPrevious:history.length?overlap:null,checks:'gold, level, 14 nearby tags, 9 debug tags, 5 defaults',diagnostics};
+ }
+ function update(){
+   if(!ui)return;
+   const now=phase();
+   if(state==='armed'&&(now.nativeTelemetry||now.coverHidden===true))restore('startup already passed; original functions restored');
+   const {g}=ui;
+   const available=Boolean(memory)&&counts.matches===1&&state==='captured; original functions restored';
+   const checked=g('guest').checked===true;
+   const build=builds();
+   const validBuild=build.length===1&&VERIFIED_BUILDS.has(build[0]);
+   g('status').textContent=!available?(state==='armed'?'正在等待原生引擎':state.includes('already')?'啟動時機已錯過；請關閉分頁重新開啟':state):!validBuild?('版本未驗證：'+(build.join(',')||'未偵測')+'；暫停比對'):!checked?'請先確認訪客模式':(scanStatus+'｜容量 '+Math.round((bytes()||0)/1048576)+' MiB');
+   const ready=available&&checked&&validBuild&&!D.hidden;
+   g('first').disabled=!ready||!!scan;
+   g('next').disabled=!ready||!!scan||!candidates;
+   g('cancel').disabled=!scan;
+   g('reset').disabled=!!scan;
+   g('result').textContent=TYPES.map(k=>k+': '+(candidates?count(candidates)[k]:'—')).join('  ');
+   g('report').value=makeReport();
+ }
+ function builds(){return [...new Set([...D.querySelectorAll('script[src]')].map(n=>{try{const u=new URL(n.src);return u.origin===origin&&u.pathname==='/game.js'&&/^[a-f0-9]{1,16}$/i.test(u.searchParams.get('v')||'')?u.searchParams.get('v'):null;}catch{return null;}}).filter(Boolean))];}
+ function makeReport(){
+   return JSON.stringify({tool:'Local numeric check',version:VERSION,origin,scope:'guest only; user-entered integer comparisons; no raw memory, no addresses, no writes, no save or network access',builds:builds(),verifiedBuilds:[...VERIFIED_BUILDS],injection,phase:phase(),orientation:own(W,'__turned')===true?'rotated':'native',state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),scanStatus,candidateCounts:count(candidates),comparisons:history,layoutMatches:previousLayouts.length,events:reportEvents},null,2);
+ }
+ function inputValue(){
+   const raw=ui.g('hp').value.trim();
+   if(!/^\d{1,8}$/.test(raw))return null;
+   const v=Number(raw);return Number.isInteger(v)&&v>=2&&v<=10000000?v:null;
+ }
+ function levelValue(){const v=Number(ui.g('level').value.trim());return Number.isInteger(v)&&v>=1&&v<=1000?v:null;}
+ function cancel(reason,invalid=false){
+   if(scan){clearTimeout(scan.timer);scan=null;}
+   if(invalid){candidates=null;sessionBuffer=null;history=[];previousLayouts=[];}
+   scanStatus=reason;update();
+ }
+ function reset(){if(scan)return;candidates=null;sessionBuffer=null;history=[];previousLayouts=[];scanStatus='已清除比對';update();}
+ function finish(job){
+   if(scan!==job)return;
+   scan=null;
+   candidates=job.out;sessionBuffer=job.buffer;
+   let layout;
+   try{layout=checkLayouts(job);}catch{layout={matches:0,error:'layout check unavailable'};previousLayouts=[];}
+   history.push({step:history.length+1,enteredGold:job.value,enteredLevel:job.level,counts:count(candidates),layout,durationMs:Date.now()-job.start,kind:job.mode});
+   scanStatus='比對完成 '+history.length+' 次｜結構吻合 '+previousLayouts.length+' 組（唯讀）';
+   update();
+ }
+ function add(job,k,i){if(job.out[k].length>=CAP)throw new Error('too many');job.out[k].push(i);}
+ function chunk(job){
+   if(scan!==job)return;
+   if(D.hidden||!ui.g('guest').checked){cancel('頁面離開或訪客確認取消');return;}
+   if(currentBuffer()!==job.buffer||job.buffer.byteLength!==job.size){cancel('記憶體容量變動，請重新初次比對',true);return;}
+   if(Date.now()-job.start>45000){cancel('比對逾時，請重試');return;}
+   const v=job.value;
+   try{
+     // Typed array views only; there is no snapshot, copying, or memory modification.
+     const i32=new Int32Array(job.buffer), f32=new Float32Array(job.buffer), f64=new Float64Array(job.buffer);
+     const test=(k,i)=>k==='i32'?i32[i]===v:k==='i64'?i32[i]===v&&i32[i+1]===0:k==='f32'?f32[i]===v:f64[i/2]===v;
+     if(job.mode==='first'){
+       const end=Math.min(job.pos+WORDS_PER_SLICE,i32.length);
+       for(let i=job.pos;i<end;i++){
+         if(i32[i]===v){add(job,'i32',i);if((i&1)===0&&i+1<i32.length&&i32[i+1]===0)add(job,'i64',i);}
+         if(f32[i]===v)add(job,'f32',i);
+         if((i&1)===0&&i/2<f64.length&&f64[i/2]===v)add(job,'f64',i);
+       }
+       job.pos=end;
+       if(end===i32.length){finish(job);return;}
+       scanStatus='初次比對 '+Math.floor(end/i32.length*100)+'%';
+     }else{
+       let budget=WORDS_PER_SLICE;
+       while(job.typeIndex<TYPES.length&&budget>0){
+         const k=TYPES[job.typeIndex],arr=job.input[k];
+         while(job.pos<arr.length&&budget>0){
+           const i=arr[job.pos++];budget--;
+           if(test(k,i))add(job,k,i);
+         }
+         if(job.pos===arr.length){job.typeIndex++;job.pos=0;}
+       }
+       if(job.typeIndex===TYPES.length){finish(job);return;}
+       scanStatus='縮小候選中';
+     }
+     ui.g('status').textContent=scanStatus;
+     job.timer=setTimeout(()=>chunk(job),4);
+   }catch(e){cancel(e?.message==='too many'?'候選過多，請換較大的金幣數值 後重試':'比對中斷，請重試');}
+ }
+ function start(mode){
+   if(scan||!ui?.g('guest').checked||D.hidden)return;
+   if(!memory||counts.matches!==1||state!=='captured; original functions restored'){scanStatus='尚未連接原生記憶體';update();return;}
+   const b=builds();if(b.length!==1||!VERIFIED_BUILDS.has(b[0])){scanStatus='遊戲版本不同，停止比對';update();return;}
+   const v=inputValue(),level=levelValue(),buffer=currentBuffer();
+   if(level===null){scanStatus='請輸入畫面上的角色等級';update();return;}
+   if(v===null){scanStatus='請輸入畫面當前金幣（整數 2 至 10000000）';update();return;}
+   if(!buffer||buffer.byteLength===0||buffer.byteLength>MAX_BYTES||buffer.byteLength%8!==0){scanStatus='記憶體超過安全比對上限或未就緒';update();return;}
+   if(mode==='next'){
+     if(!candidates||buffer!==sessionBuffer){cancel('候選已失效，請初次比對',true);return;}
+     if(history.at(-1)?.enteredGold===v){scanStatus='請先讓金幣變成另一個數值';update();return;}
+     if(history.length>=12){scanStatus='已達 12 次比對上限，請匯出結果';update();return;}
+   }else{candidates=null;sessionBuffer=null;history=[];previousLayouts=[];}
+   scan={mode,value:v,level,buffer,size:buffer.byteLength,pos:0,typeIndex:0,out:empty(),input:candidates,start:Date.now(),timer:null};
+   scanStatus='準備比對，請保持金幣不變';update();
+   const job=scan;job.timer=setTimeout(()=>chunk(job),0);
+ }
+ W.addEventListener('pagehide',()=>{cancel('頁面離開',true);if(state==='armed')restore('page hidden; original functions restored');memory=null;},{once:true});
+ function mount(){
+   if(!D.body||D.getElementById('sg-check-007'))return;
+   const host=D.createElement('div');host.id='sg-check-007';const s=host.attachShadow({mode:'closed'});
+   s.innerHTML=`<style>:host{all:initial;position:fixed;z-index:2147483646;left:0;top:0;transform-origin:0 0;pointer-events:none;font:14px -apple-system,BlinkMacSystemFont,sans-serif;color:#eee}*{box-sizing:border-box}.dock{position:absolute;right:8px;top:8px;pointer-events:none}.dock>button,section{pointer-events:auto}button,input{font:inherit;color:inherit;background:#242529;border:1px solid #51525a;border-radius:8px;padding:9px;touch-action:manipulation}button:disabled{opacity:.4}section{margin-top:6px;width:min(340px,calc(var(--sg-width,100vw) - 20px));padding:10px;background:#111215;border:1px solid #45464d;border-radius:12px;max-height:calc(var(--sg-height,100vh) - 60px);overflow:auto;overscroll-behavior:contain}p{font-size:12px;line-height:1.5}textarea{width:100%;height:80px;color:#eee;background:#191a1e;border:1px solid #444;border-radius:6px;padding:6px}input[type=number]{width:100%;margin:5px 0;font-size:16px}.buttons{display:flex;flex-wrap:wrap;gap:5px}[hidden]{display:none!important}</style><div class="dock"><button id="toggle">SG · 比對</button><section id="panel" hidden><b>SG 唯讀數值比對 0.0.7</b><p>請輸入金幣和角色等級，初次比對後正常取得少量金幣，再縮小候選。分組檢查資料結構，報告僅含驗證摘要。</p><label><input id="guest" type="checkbox"> 我正在使用未登入的訪客模式</label><input id="hp" type="number" min="2" max="10000000" inputmode="numeric" placeholder="目前金幣"><input id="level" type="number" min="1" max="1000" inputmode="numeric" placeholder="角色等級"><div class="buttons"><button id="first">初次比對</button><button id="next">縮小候選</button><button id="cancel">停止</button><button id="reset">重設</button></div><p id="status"></p><p id="result"></p><div class="buttons"><button id="refresh">檢查連接</button><button id="export">匯出 TXT</button></div><textarea id="report" readonly aria-label="診斷報告"></textarea></section></div>`;
+   const g=k=>s.getElementById(k);ui={g};
+   function layout(){
+     const w=W.innerWidth||D.documentElement?.clientWidth||0,h=W.innerHeight||D.documentElement?.clientHeight||0;
+     const turned=own(W,'__turned')===true;
+     const logicalW=turned?h:w,logicalH=turned?w:h;
+     host.style.width=logicalW+'px';host.style.height=logicalH+'px';
+     host.style.transform=turned?'translateX('+w+'px) rotate(90deg)':'none';
+     host.style.setProperty('--sg-width',logicalW+'px');host.style.setProperty('--sg-height',logicalH+'px');
+   }
+   W.addEventListener('resize',layout,{passive:true});
+   W.addEventListener('orientationchange',()=>setTimeout(layout,150),{passive:true});
+   layout();
+   g('toggle').onclick=()=>{g('panel').hidden=!g('panel').hidden;layout();update();};
+   g('guest').onchange=()=>{if(!g('guest').checked)cancel('未確認訪客模式',true);else update();};
+   g('first').onclick=()=>start('first');g('next').onclick=()=>start('next');
+   g('cancel').onclick=()=>cancel('已停止');g('reset').onclick=reset;
+   g('refresh').onclick=update;
+   g('export').onclick=()=>{update();const u=URL.createObjectURL(new Blob([makeReport()],{type:'text/plain;charset=utf-8'}));const a=D.createElement('a');a.href=u;a.download='local-check-07-report.txt';a.style.display='none';D.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);};
+   D.body.append(host);update();
+ }
+ if(D.body)mount();else D.addEventListener('DOMContentLoaded',mount,{once:true});
+})();
