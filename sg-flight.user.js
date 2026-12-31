@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SG Flight
 // @namespace    sg-local-diagnostics
-// @version      0.7.1
+// @version      0.7.2
 // @description  獨立玩家定位、即時數值與 TXT 診斷
 // @match        https://summon-gorge.github.io/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
  'use strict';
- const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.7.1';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.7.2';
  if(W.top!==W.self || location.origin!==origin) return;
  const marker=Symbol.for('sg.startup.observer.019');
  if(Object.prototype.hasOwnProperty.call(W,marker))return;
@@ -293,7 +293,7 @@ button,summary{min-height:40px}summary{padding:10px 0;color:#a9c4da}
 #step{display:block;color:#87ead2;margin:8px 0;font-size:13px}
 p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertical-align:middle}
 #halt{color:#ffadb6}#status{color:#b8cadb}
-</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Flight</button><section id="panel" hidden><b>SG Flight 0.7.1</b><p id="network"></p><p>換裝或換圖前請停止。無法防秒殺。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p id="playerStatus"></p><label><input id="hpLock" type="checkbox" checked> 鎖目前 HP</label><p><label>水爆術候選冷卻 <select id="cd"><option value="0">關</option><option>50</option><option>75</option><option>90</option><option>100</option></select> %</label></p><p>僅限舊版觀察到的單一計時器。套用後從下次施放開始。</p><button id="applyMod">套用</button> <button id="halt">停止</button><p id="feedback"></p><button id="export">匯出 TXT</button><details><summary>報告</summary><textarea id="report" readonly></textarea></details></section></div>`;
+</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Flight</button><section id="panel" hidden><b>SG Flight 0.7.2</b><p id="network"></p><p>換裝或換圖前請停止。無法防秒殺。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p id="playerStatus"></p><label><input id="hpLock" type="checkbox" checked> 鎖目前 HP</label><p><label>水爆術候選冷卻 <select id="cd"><option value="0">關</option><option>50</option><option>75</option><option>90</option><option>100</option></select> %</label></p><p>僅單一候選技能。3a3e0a87 需先觀察一次完整倒數，期間只施放水爆術。</p><button id="applyMod">套用</button> <button id="halt">停止</button><p id="feedback"></p><button id="export">匯出 TXT</button><details><summary>報告</summary><textarea id="report" readonly></textarea></details></section></div>`;
    const g=k=>s.getElementById(k);ui={g};
    const dock=g('dock'),handle=g('toggle');
    let logicalW=0,logicalH=0,screenW=0,turned=false,position=null,drag=null,suppressClick=false;
@@ -359,7 +359,23 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
    function applyFrame(a,v){
      const d=new DataView(a.p.buffer), base=a.p.layout.mpData;
      if(a.hp && v.hp>0 && v.hp<a.hp)d.setBigInt64(base-24,BigInt(a.hp),true);
-     if(a.reduction && a.previous<=0 && v.skill>=4 && v.skill<=5.2 && v.mp<a.mp-0.01){
+     const start=a.previous<=0 && v.skill>=4 && v.skill<=5.2 && v.mp<a.mp-0.01;
+     if(a.calibrate){
+       const now=performance.now();
+       if(start)a.sample={start:now,last:now,initial:v.skill};
+       const q=a.sample;
+       if(q){
+         if(now-q.last>400||(!start&&v.skill>a.previous+0.01))a.sample=null;
+         else if(v.skill===0){
+           const dt=(now-q.start)/1000;
+           if(dt>=4.4&&dt<=5.6&&Math.abs(dt-q.initial)<0.65){
+             a.calibrate=false;msg(a.label+' · 已觀察完整倒數，下次符合時套用');
+           }
+           a.sample=null;
+         }else q.last=now;
+       }
+     }
+     if(a.reduction && !a.calibrate && start){
        a.previous=v.skill*(100-a.reduction)/100;
        d.setFloat64(base+48,a.previous,true);
        msg(a.label+' · 觸發 '+(++a.count)+' 次');
@@ -381,9 +397,9 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
      if(!v||!v.hp)return msg('請離線並核對 HP／MP');
      const hp=g('hpLock').checked?v.hp:0,reduction=Number(g('cd').value);
      if(!hp&&!reduction)return msg('已停止');
-     if(reduction&&!['bdee0d39','fe6cd1a9'].includes(p.build))return msg('此版本未核對計時器，請關閉冷卻選項後再套用鎖血');
+     if(reduction&&!['bdee0d39','fe6cd1a9','3a3e0a87'].includes(p.build))return msg('此版本未核對計時器，請關閉冷卻選項後再套用鎖血');
      const label=(hp?'HP '+hp:'鎖血關')+' · 冷卻縮減 '+reduction+'%';
-     active={p,hp,reduction,previous:v.skill,mp:v.mp,count:0,label};msg(label+' · 觸發 0 次');tickMod();
+     active={p,hp,reduction,previous:v.skill,mp:v.mp,count:0,label,calibrate:!!reduction&&p.build==='3a3e0a87'};msg(label+(active.calibrate?' · 等待首次完整倒數':' · 觸發 0 次'));tickMod();
    };
    W.addEventListener('online',()=>{stopMod('已恢復連線，鎖血停止');clearAll('請離線後重新定位');});
    W.addEventListener('offline',update);
