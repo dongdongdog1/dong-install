@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SG Pocket
 // @namespace    sg-local-diagnostics
-// @version      0.4.0
+// @version      0.5.0
 // @description  獨立玩家定位、即時數值與 TXT 診斷
 // @match        https://summon-gorge.github.io/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
  'use strict';
- const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.4.0';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.5.0';
  if(W.top!==W.self || location.origin!==origin) return;
  const marker=Symbol.for('sg.startup.observer.019');
  if(Object.prototype.hasOwnProperty.call(W,marker))return;
@@ -93,7 +93,7 @@
    if(autoScan || playerScan || playerSampling)return '處理中';
    if(playerCandidate)return '核對 HP 與 MP';
    if(!playerProof)return '按自動定位玩家';
-   return playerSummary?'取樣完成，可匯出 TXT':'已核對，可取樣 8 秒';
+   return playerSummary?'取樣完成，可匯出 TXT':'已核對，可取樣 15 秒';
  }
  const scanStats={};
  const MAX_BYTES=256*1024*1024, WORDS_PER_SLICE=131072;
@@ -256,23 +256,39 @@
    if(c.display.hp!==v.hp||c.display.mp!==mp){c.display={hp:v.hp,mp};playerStatus='數值更新：HP '+v.hp+'、MP 約 '+mp+'，請再次核對';update();return;}
    playerProof={build:builds()[0],layout:c.layout,memory:c.memory,buffer:c.buffer};playerCandidate=null;playerStatus='玩家已核對，請開始取樣後自然施放技能';playerRecord('user confirmed visible player values',{hp:v.hp,mp});update();
  }
+ const sessions=[];
+ const waterBuild=()=>builds()[0]==='bdee0d39';
+ const waterReady=()=>waterBuild() && playerSummary?.target==='水爆術' && playerSummary.paired;
  function samplePlayer(){
    if(!playerReady()||!playerProof||playerSampling||playerScan)return;
    const p=playerProof;if(p.memory!==memory||p.buffer!==currentBuffer()){stopPlayer('玩家資料已變更，請重新定位',true);return;}
    const start=playerRead(p.layout,p.buffer);if(!start){stopPlayer('玩家資料無法再驗證',true);return;}
    const job={p,start:Date.now(),timer:null,n:0,minMP:start.mp,maxMP:start.mp,lastMP:start.mp,mpDown:0,mpUp:0,maxAttack:0,maxSkill:0,attackPositive:0,skillPositive:0};
-   playerSampling=job;playerStatus='取樣中 8 秒：請使用普攻和第一個主動技能';update();
+   job.target=ui.g('target').value;
+   job.trace=[];job.marked=null;job.lastTimer=start.skill;job.paired=false;
+   playerSummary=null;
+   playerSampling=job;playerStatus='取樣中，請只施放一次「'+job.target+'」';update();
    function tick(){
      if(playerSampling!==job)return;
      const v=playerReady()&&job.p.buffer===currentBuffer()?playerRead(job.p.layout,job.p.buffer):null;
      if(!v){stopPlayer('取樣中斷，請重新定位',true);return;}
+     const ms=Date.now()-job.start;
+     const drop=job.lastMP-v.mp;
+     if(drop>0.01 && v.skill>job.lastTimer+0.05 && job.lastTimer<=0.05)job.paired=true;
+     job.lastTimer=v.skill;
+     job.trace.push({ms,mp:+v.mp.toFixed(2),mpDrop:+Math.max(0,drop).toFixed(2),observedTimer:+v.skill.toFixed(2)});
+     ui.g('playerStatus').textContent=job.target+' · 剩 '+Math.max(0,Math.ceil((15000-ms)/1000))+' 秒｜只施放一次';
      job.n++;job.minMP=Math.min(job.minMP,v.mp);job.maxMP=Math.max(job.maxMP,v.mp);
      if(v.mp<job.lastMP-0.01)job.mpDown++;if(v.mp>job.lastMP+0.01)job.mpUp++;job.lastMP=v.mp;
      job.maxAttack=Math.max(job.maxAttack,v.attack);job.maxSkill=Math.max(job.maxSkill,v.skill);
      if(v.attack>0)job.attackPositive++;if(v.skill>0)job.skillPositive++;
-     if(Date.now()-job.start>=8000){
-       playerSampling=null;playerSummary={samples:job.n,mpMin:Math.round(job.minMP*100)/100,mpMax:Math.round(job.maxMP*100)/100,mpDecreases:job.mpDown,mpIncreases:job.mpUp,attackPositive:job.attackPositive,firstSkillPositive:job.skillPositive,maxAttackSeconds:Math.round(job.maxAttack*100)/100,maxFirstSkillSeconds:Math.round(job.maxSkill*100)/100};
-       playerStatus='取樣完成（唯讀）';playerRecord('player sampling finished');
+     if(Date.now()-job.start>=15000){
+       playerSampling=null;playerSummary={target:job.target,paired:job.paired,samples:job.n,mpMin:Math.round(job.minMP*100)/100,mpMax:Math.round(job.maxMP*100)/100,mpDecreases:job.mpDown,mpIncreases:job.mpUp,attackPositive:job.attackPositive,waterPositive:job.skillPositive,maxAttackSeconds:Math.round(job.maxAttack*100)/100,maxWaterSeconds:Math.round(job.maxSkill*100)/100};
+       const first=job.trace.find(x=>x.mpDrop>0.01);
+       const interval=first && job.marked>first.ms?(job.marked-first.ms)/1000:null;
+       sessions.push({build:p.build,startedAt:new Date(job.start).toISOString(),summary:playerSummary,manualReadyMs:job.marked,secondsFromFirstMPDrop:interval,trace:job.trace});
+       if(sessions.length>6)sessions.shift();
+       playerStatus=job.target+' · '+(interval?'首次扣魔至手動標記約 '+interval.toFixed(2)+' 秒':first?'有扣魔，未取得完整手動計時':'未偵測扣魔');playerRecord('player sampling finished');
        update();return;
      }
      job.timer=setTimeout(tick,150);
@@ -286,7 +302,7 @@
    if(!p||!readAllowed()||p.build!==builds()[0]||p.memory!==memory||p.buffer!==currentBuffer())return null;
    return playerRead(p.layout,p.buffer);
  }
- function makeReport(){return JSON.stringify({tool:'SG Pocket',version:VERSION,origin,scope:'optional HP and skill timer writes',builds:builds(),scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),lastAction:ui?.g('feedback')?.textContent,comparison:ui?.g('diff')?.textContent,injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
+ function makeReport(){return JSON.stringify({tool:'SG Pocket',version:VERSION,origin,scope:'optional HP and skill timer writes',builds:builds(),sessions,scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),lastAction:ui?.g('feedback')?.textContent,comparison:ui?.g('diff')?.textContent,injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
  function update(){
    if(!ui)return;
    const now=phase();
@@ -297,7 +313,13 @@
    if(valid&&!KNOWN_BUILDS.has(build[0]))g('status').textContent+='（需核對）';
    g('autoStart').disabled=!readAllowed()||!!autoScan||!!playerScan||!!playerSampling;g('autoConfirm').disabled=!readAllowed()||!autoCandidate||!!autoScan;g('autoStop').disabled=!autoScan;
    g('autoStatus').textContent=autoStatus;g('playerStart').disabled=!playerReady()||!!playerScan||!!playerSampling;g('playerConfirm').disabled=!playerReady()||!playerCandidate||!!playerScan||!!playerSampling;g('playerSample').disabled=!playerReady()||!playerProof||!!playerScan||!!playerSampling;g('playerStop').disabled=!playerScan&&!playerSampling;g('playerStatus').textContent=playerStatus;
-   g('summary').textContent=playerSummary?'MP '+playerSummary.mpMin+'–'+playerSummary.mpMax+'／首技能最長觀察 '+playerSummary.maxFirstSkillSeconds+' 秒':'';
+   g('summary').textContent=playerSummary?playerSummary.target+'｜MP 下降 '+playerSummary.mpDecreases+' 次｜已存 '+sessions.length+' 組':'';
+   g('target').disabled=!!playerSampling;
+   g('mark').disabled=!playerSampling||playerSampling.marked!==null;
+   g('cd').disabled=!waterReady()||g('target').value!=='水爆術';
+   if(g('cd').disabled)g('cd').value='1';
+   g('applyMod').disabled=!!playerSampling;
+   g('waterNote').textContent=!waterBuild()?'此遊戲版本的計時器尚未確認':g('cd').disabled?'只有水爆術可調整。需在計時歸零後取樣，且扣魔與倒數同時開始。':'只調整水爆術';
    g('report').value=makeReport();
  }
  function clearAll(reason){stopPlayer(reason,true);autoAbort(reason);clearProof();autoStatus=reason;update();}
@@ -314,7 +336,9 @@ button,summary{min-height:40px}summary{padding:10px 0;color:#a9c4da}
 #step{display:block;color:#87ead2;margin:8px 0;font-size:13px}
 p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertical-align:middle}
 #halt{color:#ffadb6}#status{color:#b8cadb}
-</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Pocket</button><section id="panel" hidden><b>SG Pocket 0.4.0</b><p>實驗版，請備份存檔。遊戲可能連線或自動存檔。換角色或換裝前請停止修改。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">第一招 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button><button id="playerSample">自然取樣 8 秒</button><button id="playerStop">停止</button></div><p id="playerStatus"></p><p id="summary"></p><label><input type="checkbox" id="lock">鎖目前 HP（無法防秒殺）</label><p>第一招冷卻縮減 <select id="cd"><option value="1">關</option><option value=".5">50%</option><option value=".1">90%</option><option value="0">100%</option></select></p><button id="applyMod">套用</button> <button id="halt">停止寫入</button><p id="feedback"></p><button id="compare">換武器前／後比對</button><p id="diff"></p><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
+</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Pocket</button><section id="panel" hidden><b>SG Pocket 0.5.0</b><p>實驗版，請備份存檔。遊戲可能連線或自動存檔。換角色或換裝前請停止修改。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p>取樣技能 <select id="target"><option>水爆術</option><option>怒濤連爆</option><option>藍色隕石</option><option>海神祝福</option><option>生命之泉</option><option>潮湧術</option><option>其他技能</option></select></p>
+<p>手動選擇僅作紀錄。關閉自動戰鬥，取樣時只放一次，圖示亮起再按「已冷卻」。取樣會停止寫入。</p>
+<div class="buttons"><button id="mark">已冷卻</button><button id="playerSample">開始取樣 15 秒</button><button id="playerStop">停止</button></div><p id="playerStatus"></p><p id="summary"></p><label><input type="checkbox" id="lock">鎖目前 HP（無法防秒殺）</label><p id="waterNote"></p><p>水爆術冷卻縮減 <select id="cd"><option value="1">關</option><option value=".5">50%</option><option value=".25">75%</option><option value=".1">90%</option><option value="0">100%</option></select></p><button id="applyMod">套用</button> <button id="halt">停止寫入</button><p id="feedback"></p><button id="compare">換武器前／後比對</button><p id="diff"></p><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
    const g=k=>s.getElementById(k);ui={g};
    const dock=g('dock'),handle=g('toggle');
    let logicalW=0,logicalH=0,screenW=0,turned=false,position=null,drag=null,suppressClick=false;
@@ -365,7 +389,13 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
 
    g('guest').onchange=()=>{if(!g('guest').checked)clearAll('取消觀察確認');else update();};
    g('autoStart').onclick=startAuto;g('autoConfirm').onclick=confirmAuto;g('autoStop').onclick=()=>autoAbort('手動停止定位');
-   g('playerStart').onclick=findPlayer;g('playerConfirm').onclick=confirmPlayer;g('playerSample').onclick=samplePlayer;g('playerStop').onclick=()=>stopPlayer('手動停止',true);
+   g('playerStart').onclick=findPlayer;g('playerConfirm').onclick=confirmPlayer;g('target').onchange=()=>{stopMod('已切換取樣技能，停止寫入');g('cd').value='1';update();};
+   g('mark').onclick=()=>{
+     const j=playerSampling;
+     if(!j||j.marked!==null)return;
+     j.marked=Date.now()-j.start;g('mark').disabled=true;
+   };
+   g('playerSample').onclick=()=>{stopMod('取樣已停止寫入');samplePlayer();};g('playerStop').onclick=()=>stopPlayer('手動停止',true);
    g('reset').onclick=()=>clearAll('已清除定位');
    g('refresh').onclick=update;
    g('export').onclick=()=>{update();const u=URL.createObjectURL(new Blob([makeReport()],{type:'text/plain;charset=utf-8'}));const a=D.createElement('a');a.href=u;a.download='sg-pocket-report.txt';a.style.display='none';D.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);};
@@ -397,15 +427,15 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
      }catch{stopMod('資料已失效，已停止');}
    }
    g('applyMod').onclick=()=>{
-     if(!KNOWN_BUILDS.has(builds()[0]) && !playerSummary)return msg('新版本請先自然取樣 8 秒，確認角色資料穩定');
+     if(!KNOWN_BUILDS.has(builds()[0]) && !playerSummary)return msg('新版本請先自然取樣 15 秒，確認角色資料穩定');
      stopMod('');
      const p=playerProof,v=valid(p),factor=Number(g('cd').value);
      if(!v||!v.hp)return msg('請先核對 HP／MP 並結束取樣');
-     if(factor<1 && !(playerSummary?.firstSkillPositive>0 && playerSummary.mpDecreases>0))return msg('請先自然取樣，期間施放耗魔的第一招');
+     if(factor<1 && (!waterReady()||g('target').value!=='水爆術'))return msg('請先自然取樣，期間施放耗魔的水爆術');
      const hp=g('lock').checked?v.hp:0;
      if(!hp&&factor===1)return msg('未啟用修改');
      active={p,hp,factor,last:v.skill,frame:0};
-     msg('執行中｜HP 下限 '+(hp||'關')+'｜第一招冷卻剩 '+Math.round(factor*100)+'%');
+     msg('執行中｜HP 下限 '+(hp||'關')+'｜水爆術冷卻剩 '+Math.round(factor*100)+'%');
      tickMod();
    };
    g('halt').onclick=()=>stopMod('已停止寫入');
@@ -443,7 +473,7 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
      g('hp').textContent='HP '+(v?v.hp:'—');
      g('mp').textContent='MP '+(v?Math.round(v.mp):'—');
      g('atk').textContent='普攻 '+(v?v.attack.toFixed(2)+' 秒':'—');
-     g('skill').textContent='第一招 '+(v?v.skill.toFixed(2)+' 秒':'—');
+     g('skill').textContent=(waterBuild()?'水爆術 ':'未知計時 ')+(v?v.skill.toFixed(2)+' 秒':'—');
    }
    D.body.append(host);update();
    const timer=setInterval(renderLive,250);
