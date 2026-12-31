@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "build": "20261231rk2",
-  "validatedAt": "2026-12-31T09:19:00Z",
+  "build": "20261231tc13",
+  "validatedAt": "2026-12-31T10:15:05Z",
   "sha256": {
-    "main.js": "0906a2774cd0dfc811bdaeadfef2eff09a2c2b04c19a41162b9b633be7186439",
+    "main.js": "d1be486b89f4a03b04167a1c2bfff6ba50ed38c982f2c7b9ff8f3608bf7612b7",
     "meta.js": "a1dd9a944fb9b3b65060033fe0adabbfba54331278ed17d91b45d27b14b6e6ca",
     "gear.js": "5bab5ef701d16717bafb7a3e425ae2e7e70b70c37773253a0336be0fedd5732f",
     "album.js": "decbf5a977dd184419cf21fe578ec3c1b3af940a5d166404ba29818677c988f2",
