@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SG Pocket
 // @namespace    sg-local-diagnostics
-// @version      0.3.0
-// @description  Local HP and first skill practice
+// @version      0.4.0
+// @description  獨立玩家定位、即時數值與 TXT 診斷
 // @match        https://summon-gorge.github.io/*
 // @run-at       document-start
 // @grant        none
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
  'use strict';
- const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.3.0';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.4.0';
  if(W.top!==W.self || location.origin!==origin) return;
  const marker=Symbol.for('sg.startup.observer.019');
  if(Object.prototype.hasOwnProperty.call(W,marker))return;
@@ -91,14 +91,11 @@
    if(builds().length!==1)return '無法辨識單一版本';
    if(!ui?.g('guest').checked)return '請先勾選單機模式';
    if(autoScan || playerScan || playerSampling)return '處理中';
-   if(autoCandidate)return '核對金幣與等級';
-   if(!proof)return '按自動定位角色';
-   if(!travelState())return '角色資料失效，請重新定位角色';
-   if(travelState()?.busy)return '請等場景切換完成';
    if(playerCandidate)return '核對 HP 與 MP';
    if(!playerProof)return '按自動定位玩家';
-   return '已核對，請匯出 TXT';
+   return playerSummary?'取樣完成，可匯出 TXT':'已核對，可取樣 8 秒';
  }
+ const scanStats={};
  const MAX_BYTES=256*1024*1024, WORDS_PER_SLICE=131072;
  let proof=null,ui=null,autoScan=null,autoCandidate=null,autoStatus='尚未定位',autoEvents=[];
  let playerScan=null,playerCandidate=null,playerProof=null,playerSampling=null,playerStatus='尚未定位玩家',playerEvents=[],playerSummary=null;
@@ -210,7 +207,7 @@
    if(![-1,0,1].includes(facing))return null;
    return {hp,mp,attack,skill};
  }
- function playerReady(){return Boolean(readAllowed()&&!autoScan&&travelState()?.busy===false);}
+ function playerReady(){return Boolean(readAllowed()&&!autoScan);}
  function stopPlayer(reason,clear=false){
    if(playerScan){clearTimeout(playerScan.timer);playerScan=null;}
    if(playerSampling){clearTimeout(playerSampling.timer);playerSampling=null;}
@@ -224,8 +221,10 @@
      const w=new Uint32Array(job.buffer),end=Math.min(job.end,job.pos+WORDS_PER_SLICE);
      for(let i=job.pos;i<end;i+=2){
        if(w[i]!==3||w[i-6]!==2||w[i+6]!==3||w[i+12]!==3||w[i+24]!==1||w[i+30]!==27||w[i+132]!==28)continue;
+       scanStats.player.prefix++;
        const layout={mpData:i*4+8},data=playerRead(layout,job.buffer);
        if(!data)continue;
+       scanStats.player.full++;
        job.matches.push({layout,data});if(job.matches.length>1){stopPlayer('多個玩家結構吻合，未選擇',true);return;}
      }
      job.pos=end;
@@ -245,6 +244,7 @@
    if(!playerReady()||playerScan||playerSampling)return;
    const buffer=currentBuffer();if(!buffer||buffer.byteLength>MAX_BYTES||buffer.byteLength%8!==0){stopPlayer('記憶體超出定位條件',true);return;}
    playerCandidate=null;playerProof=null;playerSummary=null;
+   scanStats.player={prefix:0,full:0};
    playerScan={buffer,pos:24,end:buffer.byteLength/4-232,matches:[],start:Date.now(),timer:null};playerStatus='開始唯讀定位玩家';update();
    const job=playerScan;job.timer=setTimeout(()=>playerChunk(job),0);
  }
@@ -254,7 +254,7 @@
    if(!v){stopPlayer('玩家資料已變更，請重新定位',true);return;}
    const mp=Math.round(v.mp);
    if(c.display.hp!==v.hp||c.display.mp!==mp){c.display={hp:v.hp,mp};playerStatus='數值更新：HP '+v.hp+'、MP 約 '+mp+'，請再次核對';update();return;}
-   playerProof={layout:c.layout,memory:c.memory,buffer:c.buffer};playerCandidate=null;playerStatus='玩家已核對，請開始取樣後自然施放技能';playerRecord('user confirmed visible player values',{hp:v.hp,mp});update();
+   playerProof={build:builds()[0],layout:c.layout,memory:c.memory,buffer:c.buffer};playerCandidate=null;playerStatus='玩家已核對，請開始取樣後自然施放技能';playerRecord('user confirmed visible player values',{hp:v.hp,mp});update();
  }
  function samplePlayer(){
    if(!playerReady()||!playerProof||playerSampling||playerScan)return;
@@ -281,7 +281,12 @@
  }
  function builds(){return [...new Set([...D.querySelectorAll('script[src]')].map(n=>{try{const u=new URL(n.src);return u.origin===origin&&u.pathname==='/game.js'&&/^[a-f0-9]{1,16}$/i.test(u.searchParams.get('v')||'')?u.searchParams.get('v'):null;}catch{return null;}}).filter(Boolean))];}
 
- function makeReport(){return JSON.stringify({tool:'SG Pocket',version:VERSION,origin,scope:'optional HP and skill timer writes',builds:builds(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),lastAction:ui?.g('feedback')?.textContent,comparison:ui?.g('diff')?.textContent,injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
+ function currentPlayer(){
+   const p=playerProof;
+   if(!p||!readAllowed()||p.build!==builds()[0]||p.memory!==memory||p.buffer!==currentBuffer())return null;
+   return playerRead(p.layout,p.buffer);
+ }
+ function makeReport(){return JSON.stringify({tool:'SG Pocket',version:VERSION,origin,scope:'optional HP and skill timer writes',builds:builds(),scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),lastAction:ui?.g('feedback')?.textContent,comparison:ui?.g('diff')?.textContent,injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
  function update(){
    if(!ui)return;
    const now=phase();
@@ -289,7 +294,7 @@
    const g=ui.g,build=builds(),valid=build.length===1&&scanBuild(build[0]);
    g('status').textContent=!valid?'版本未確認：'+(build.join(',')||'未偵測')+'；停止定位':state!=='captured; original functions restored'?state:'版本 '+build[0]+'｜練習版｜'+Math.round((bytes()||0)/1048576)+' MiB';
    g('step').textContent='下一步｜'+nextStep();
-   if(valid&&!KNOWN_BUILDS.has(build[0]))g('status').textContent+='（新版本，需重新核對數值）';
+   if(valid&&!KNOWN_BUILDS.has(build[0]))g('status').textContent+='（需核對）';
    g('autoStart').disabled=!readAllowed()||!!autoScan||!!playerScan||!!playerSampling;g('autoConfirm').disabled=!readAllowed()||!autoCandidate||!!autoScan;g('autoStop').disabled=!autoScan;
    g('autoStatus').textContent=autoStatus;g('playerStart').disabled=!playerReady()||!!playerScan||!!playerSampling;g('playerConfirm').disabled=!playerReady()||!playerCandidate||!!playerScan||!!playerSampling;g('playerSample').disabled=!playerReady()||!playerProof||!!playerScan||!!playerSampling;g('playerStop').disabled=!playerScan&&!playerSampling;g('playerStatus').textContent=playerStatus;
    g('summary').textContent=playerSummary?'MP '+playerSummary.mpMin+'–'+playerSummary.mpMax+'／首技能最長觀察 '+playerSummary.maxFirstSkillSeconds+' 秒':'';
@@ -300,7 +305,16 @@
  function mount(){
    if(!D.body||D.getElementById('sg-check-019'))return;
    const host=D.createElement('div');host.id='sg-check-019';const s=host.attachShadow({mode:'closed'});
-   s.innerHTML=`<style>:host{all:initial;position:fixed;z-index:2147483646;left:0;top:0;transform-origin:0 0;pointer-events:none;font:14px -apple-system,BlinkMacSystemFont,sans-serif;color:#eee}*{box-sizing:border-box}.dock{position:absolute;right:8px;top:8px;pointer-events:none}.dock>button,section{pointer-events:auto}.dock>button{touch-action:none;cursor:grab;-webkit-user-select:none;user-select:none}button,input,select{font:inherit;color:inherit;background:#242529;border:1px solid #51525a;border-radius:8px;padding:9px;touch-action:manipulation}button:disabled{opacity:.4}section{margin-top:6px;width:min(340px,calc(var(--sg-width,100vw) - 20px));padding:10px;background:#111215;border:1px solid #45464d;border-radius:12px;max-height:calc(var(--sg-height,100vh) - 60px);overflow:auto;overscroll-behavior:contain}p{font-size:12px;line-height:1.5}textarea{width:100%;height:80px;color:#eee;background:#191a1e;border:1px solid #444;border-radius:6px;padding:6px}input[type=number]{width:100%;margin:5px 0;font-size:16px}.buttons{display:flex;flex-wrap:wrap;gap:5px}[hidden]{display:none!important}</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Pocket</button><section id="panel" hidden><b>SG Pocket 0.3.0</b><p>實驗版，請備份存檔。遊戲可能連線或自動存檔。換角色或換裝前請停止修改。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><b id="step"></b><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button><button id="playerSample">自然取樣 8 秒</button><button id="playerStop">停止</button></div><p id="playerStatus"></p><p id="summary"></p><label><input type="checkbox" id="lock">鎖目前 HP（無法防秒殺）</label><p>第一招冷卻縮減 <select id="cd"><option value="1">關</option><option value=".5">50%</option><option value=".1">90%</option><option value="0">100%</option></select></p><button id="applyMod">套用</button> <button id="halt">停止寫入</button><p id="feedback"></p><button id="compare">換武器前／後比對</button><p id="diff"></p><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><textarea id="report" readonly aria-label="診斷報告"></textarea></section></div>`;
+   s.innerHTML=`<style>:host{all:initial;position:fixed;z-index:2147483646;left:0;top:0;transform-origin:0 0;pointer-events:none;font:14px -apple-system,BlinkMacSystemFont,sans-serif;color:#eee}*{box-sizing:border-box}.dock{position:absolute;right:8px;top:8px;pointer-events:none}.dock>button,section{pointer-events:auto}.dock>button{touch-action:none;cursor:grab;-webkit-user-select:none;user-select:none}button,input,select{font:inherit;color:inherit;background:#242529;border:1px solid #51525a;border-radius:8px;padding:9px;touch-action:manipulation}button:disabled{opacity:.4}section{margin-top:6px;width:min(340px,calc(var(--sg-width,100vw) - 20px));padding:10px;background:#111215;border:1px solid #45464d;border-radius:12px;max-height:calc(var(--sg-height,100vh) - 60px);overflow:auto;overscroll-behavior:contain}p{font-size:12px;line-height:1.5}textarea{width:100%;height:80px;color:#eee;background:#191a1e;border:1px solid #444;border-radius:6px;padding:6px}input[type=number]{width:100%;margin:5px 0;font-size:16px}.buttons{display:flex;flex-wrap:wrap;gap:5px}[hidden]{display:none!important}section{padding:12px;background:#101824;max-height:calc(var(--sg-height,100vh) - 68px)}
+button,summary{min-height:40px}summary{padding:10px 0;color:#a9c4da}
+#live{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:10px 0;font-variant-numeric:tabular-nums}
+#live span{padding:8px;background:#1c293b;border-radius:8px}
+#hp{color:#ffadb6}#mp{color:#89d5ff}
+#playerStart,#applyMod,#export{background:#87ead2;color:#10202a;font-weight:bold}
+#step{display:block;color:#87ead2;margin:8px 0;font-size:13px}
+p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertical-align:middle}
+#halt{color:#ffadb6}#status{color:#b8cadb}
+</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Pocket</button><section id="panel" hidden><b>SG Pocket 0.4.0</b><p>實驗版，請備份存檔。遊戲可能連線或自動存檔。換角色或換裝前請停止修改。</p><label><input id="guest" type="checkbox"> 僅在自己的離線單機使用</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">第一招 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button><button id="playerSample">自然取樣 8 秒</button><button id="playerStop">停止</button></div><p id="playerStatus"></p><p id="summary"></p><label><input type="checkbox" id="lock">鎖目前 HP（無法防秒殺）</label><p>第一招冷卻縮減 <select id="cd"><option value="1">關</option><option value=".5">50%</option><option value=".1">90%</option><option value="0">100%</option></select></p><button id="applyMod">套用</button> <button id="halt">停止寫入</button><p id="feedback"></p><button id="compare">換武器前／後比對</button><p id="diff"></p><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
    const g=k=>s.getElementById(k);ui={g};
    const dock=g('dock'),handle=g('toggle');
    let logicalW=0,logicalH=0,screenW=0,turned=false,position=null,drag=null,suppressClick=false;
@@ -359,7 +373,7 @@
    const msg=t=>{g('feedback').textContent=t;};
    function valid(p){
      return p && p===playerProof && !playerScan && !playerSampling && playerReady() &&
-       p.memory===memory && p.buffer===currentBuffer() && playerRead(p.layout,p.buffer);
+       currentPlayer();
    }
    function stopMod(t){
      if(active)cancelAnimationFrame(active.frame);
@@ -387,7 +401,7 @@
      stopMod('');
      const p=playerProof,v=valid(p),factor=Number(g('cd').value);
      if(!v||!v.hp)return msg('請先核對 HP／MP 並結束取樣');
-     if(factor<1 && !(playerSummary?.skillPositive>0 && playerSummary.mpDecreases>0))return msg('請先自然取樣，期間施放耗魔的第一招');
+     if(factor<1 && !(playerSummary?.firstSkillPositive>0 && playerSummary.mpDecreases>0))return msg('請先自然取樣，期間施放耗魔的第一招');
      const hp=g('lock').checked?v.hp:0;
      if(!hp&&factor===1)return msg('未啟用修改');
      active={p,hp,factor,last:v.skill,frame:0};
@@ -418,7 +432,22 @@
        changes.push('#'+i+' '+before.values[i]+' → '+n);
      before=null;g('diff').textContent=changes.join(' ／ ')||'這組欄位沒有變化';
    };
+   function renderLive(){
+     if(D.hidden)return;
+     const v=currentPlayer();
+     if(playerProof&&!v&&!autoScan){
+       if(active)stopMod('已停止寫入');
+       stopPlayer('版本或資料已變更，請重新定位玩家',true);
+     }
+     if(g('panel').hidden)return;
+     g('hp').textContent='HP '+(v?v.hp:'—');
+     g('mp').textContent='MP '+(v?Math.round(v.mp):'—');
+     g('atk').textContent='普攻 '+(v?v.attack.toFixed(2)+' 秒':'—');
+     g('skill').textContent='第一招 '+(v?v.skill.toFixed(2)+' 秒':'—');
+   }
    D.body.append(host);update();
+   const timer=setInterval(renderLive,250);
+   W.addEventListener('pagehide',e=>{if(active)stopMod('離開頁面');if(!e.persisted)clearInterval(timer);},{once:true});
  }
  if(D.body)mount();else D.addEventListener('DOMContentLoaded',mount,{once:true});
 })();
