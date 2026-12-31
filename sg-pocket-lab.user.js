@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SG Pocket Lab
 // @namespace    sg-local-diagnostics
-// @version      0.6.0
+// @version      0.6.1
 // @description  獨立玩家定位、即時數值與 TXT 診斷
 // @match        https://summon-gorge.github.io/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
  'use strict';
- const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.6.0';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.6.1';
  if(W.top!==W.self || location.origin!==origin) return;
  const marker=Symbol.for('sg.startup.observer.019');
  if(Object.prototype.hasOwnProperty.call(W,marker))return;
@@ -92,8 +92,8 @@
    if(!ui?.g('guest').checked)return '請先勾選唯讀觀察';
    if(autoScan || playerScan || playerSampling)return '處理中';
    if(playerCandidate)return '核對 HP 與 MP';
-   if(!playerProof)return '按自動定位玩家';
-   return playerSummary?'取樣完成，可匯出 TXT':'已核對，可取樣 15 秒';
+   if(!playerProof)return ui.g('listen').checked?'等待遊戲載入或自動重試':'按自動定位玩家';
+   return ui.g('listen').checked?'自動記錄中，可收起面板':'自動記錄已暫停';
  }
  const scanStats={};
  const MAX_BYTES=256*1024*1024, WORDS_PER_SLICE=131072;
@@ -235,7 +235,14 @@
        if(playerScan!==job)return;
        const data=currentBuffer()===job.buffer&&playerReady()?playerRead(layout,job.buffer):null;
        if(!data){stopPlayer('第二次玩家驗證未通過',true);return;}
-       playerScan=null;playerCandidate={layout,buffer:job.buffer,memory,display:{hp:data.hp,mp:Math.round(data.mp)}};
+       playerScan=null;
+       if(ui.g('listen').checked){
+         playerProof={build:builds()[0],layout,memory,buffer:job.buffer};
+         playerStatus='唯一候選通過兩次檢查，已自動連接';
+         playerRecord('auto verified unique candidate',{elapsedMs:Date.now()-job.start,matches:1});
+         update();return;
+       }
+       playerCandidate={layout,buffer:job.buffer,memory,display:{hp:data.hp,mp:Math.round(data.mp)}};
        playerStatus='找到玩家：HP '+data.hp+'、MP 約 '+Math.round(data.mp)+'，請核對畫面';playerRecord('unique player structure reverified',{elapsedMs:Date.now()-job.start,matches:1});update();
      },250);
    }catch{stopPlayer('玩家定位中斷',true);}
@@ -254,7 +261,7 @@
    if(!v){stopPlayer('玩家資料已變更，請重新定位',true);return;}
    const mp=Math.round(v.mp);
    if(c.display.hp!==v.hp||c.display.mp!==mp){c.display={hp:v.hp,mp};playerStatus='數值更新：HP '+v.hp+'、MP 約 '+mp+'，請再次核對';update();return;}
-   playerProof={build:builds()[0],layout:c.layout,memory:c.memory,buffer:c.buffer};playerCandidate=null;playerStatus='玩家已核對，請開始取樣後自然施放技能';playerRecord('user confirmed visible player values',{hp:v.hp,mp});update();
+   playerProof={build:builds()[0],layout:c.layout,memory:c.memory,buffer:c.buffer};playerCandidate=null;playerStatus='玩家已核對，可正常遊玩';playerRecord('user confirmed visible player values',{hp:v.hp,mp});update();
  }
  const sessions=[];
  function summarize(rows){
@@ -320,7 +327,42 @@
    if(!p||!readAllowed()||p.build!==builds()[0]||p.memory!==memory||p.buffer!==currentBuffer())return null;
    return playerRead(p.layout,p.buffer);
  }
- function makeReport(){return JSON.stringify({tool:'SG Pocket Lab',version:VERSION,origin,scope:'read-only',statistics:summarize(sessions),builds:builds(),sessions,scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
+ const automatic={events:[],dropped:0,periodMs:100};
+ let prev=null,run=null,series=0;
+ function logObservation(item){
+   automatic.events.push({...item,series,build:playerProof.build,at:new Date().toISOString()});
+   if(automatic.events.length>300){automatic.events.shift();automatic.dropped++;}
+ }
+ function resetObservation(){
+   if(run)run.status='interrupted';
+   run=null;prev=null;
+ }
+ function observeLive(v){
+   const now=performance.now();
+   if(!v||!ui.g('listen').checked){resetObservation();return;}
+   if(!prev||prev.owner!==playerProof||now-prev.time>400){
+     resetObservation();series++;
+   }else{
+     const gap=Math.round(now-prev.time);
+     const delta=prev.mp-v.mp;
+     if(delta>0.01)logObservation({kind:'mpDrop',net:+delta.toFixed(2),gapMs:gap});
+     if(run){
+       run.maxGapMs=Math.max(run.maxGapMs,gap);
+       if(v.skill===0){
+         run.status='complete';run.durationMs=Math.round(now-run.startMs);
+         run.finishedAt=new Date().toISOString();run=null;
+       }else if(v.skill>prev.skill+0.01){
+         run.status='restarted';run=null;
+       }
+     }
+     if(prev.skill===0&&v.skill>0){
+       logObservation({kind:'timer',status:'running',skill:'未辨識',startMs:Math.round(now),firstValue:v.skill,maxGapMs:gap});
+       run=automatic.events.at(-1);
+     }
+   }
+   prev={owner:playerProof,mp:v.mp,skill:v.skill,time:now};
+ }
+ function makeReport(){return JSON.stringify({tool:'SG Pocket Lab',version:VERSION,origin,scope:'read-only',automatic,statistics:summarize(sessions),builds:builds(),sessions,scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
  function update(){
    if(!ui)return;
    const now=phase();
@@ -354,9 +396,9 @@ button,summary{min-height:40px}summary{padding:10px 0;color:#a9c4da}
 #step{display:block;color:#87ead2;margin:8px 0;font-size:13px}
 p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertical-align:middle}
 #halt{color:#ffadb6}#status{color:#b8cadb}
-#stats{white-space:pre-line;overflow-wrap:anywhere;color:#a5f3e1}input:not([type=checkbox]),select{font-size:16px;max-width:100%}#mark:enabled{color:#111;background:#ffd589}button{min-height:44px}#panel{padding-bottom:18px}</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Lab</button><section id="panel" hidden><b>SG Pocket Lab 0.6.0</b><p>僅記錄本頁最近 20 組。重新整理前請匯出。</p><label><input id="guest" type="checkbox"> 啟用唯讀觀察</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p><input id="role" maxlength="24" placeholder="職業／元素（選填）"></p><p>取樣技能 <select id="target"><option>水爆術</option><option>怒濤連爆</option><option>藍色隕石</option><option>海神祝福</option><option>生命之泉</option><option>潮湧術</option><option>普攻對照</option><option>靜止對照</option><option>其他技能</option></select><input id="custom" maxlength="24" placeholder="技能名稱"></p>
+#stats{white-space:pre-line;overflow-wrap:anywhere;color:#a5f3e1}input:not([type=checkbox]),select{font-size:16px;max-width:100%}#mark:enabled{color:#111;background:#ffd589}button{min-height:44px}#panel{padding-bottom:18px}</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Lab</button><section id="panel" hidden><b>SG Pocket Lab 0.6.1</b><p>保留最近 300 筆自動事件、20 組手動取樣。重新整理前請匯出。</p><label><input id="guest" type="checkbox" checked> 啟用唯讀觀察</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p><label><input id="listen" type="checkbox" checked> 自動定位與記錄</label></p><p id="pulse">等待玩家定位</p><button id="quick">匯出 TXT</button><details><summary>選用 · 手動標記技能</summary><p><input id="role" maxlength="24" placeholder="職業／元素（選填）"></p><p>取樣技能 <select id="target"><option>水爆術</option><option>怒濤連爆</option><option>藍色隕石</option><option>海神祝福</option><option>生命之泉</option><option>潮湧術</option><option>普攻對照</option><option>靜止對照</option><option>其他技能</option></select><input id="custom" maxlength="24" placeholder="技能名稱"></p>
 <p>手動選擇僅作紀錄。關閉自動戰鬥，取樣時只放一次，圖示亮起再按「已冷卻」。扣魔後才可標記。</p>
-<div class="buttons"><button id="mark">已冷卻</button><button id="playerSample">開始取樣 15 秒</button><button id="playerStop">停止</button></div><p id="playerStatus"></p><p id="summary"></p><details open><summary>技能統計 · 僅單次扣魔納入手動中位數</summary><p id="stats"></p><p>扣魔間隔包含等待時間，不代表技能冷卻。</p></details><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
+<div class="buttons"><button id="mark">已冷卻</button><button id="playerSample">開始取樣 15 秒</button><button id="playerStop">停止</button></div></details><p id="playerStatus"></p><p id="summary"></p><details open><summary>技能統計 · 僅單次扣魔納入手動中位數</summary><p id="stats"></p><p>扣魔間隔包含等待時間，不代表技能冷卻。</p></details><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
    const g=k=>s.getElementById(k);ui={g};
    const dock=g('dock'),handle=g('toggle');
    let logicalW=0,logicalH=0,screenW=0,turned=false,position=null,drag=null,suppressClick=false;
@@ -414,16 +456,23 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
      j.marked=Date.now()-j.start;g('mark').disabled=true;
    };
    g('playerSample').onclick=samplePlayer;g('playerStop').onclick=()=>stopPlayer('手動取消',!!playerScan);
-   g('reset').onclick=()=>clearAll('已清除定位');
+   g('reset').onclick=()=>{g('listen').checked=false;resetObservation();clearAll('已停止自動定位');};
    g('refresh').onclick=update;
    g('export').onclick=()=>{update();const u=URL.createObjectURL(new Blob([makeReport()],{type:'text/plain;charset=utf-8'}));const a=D.createElement('a');a.href=u;a.download='sg-lab-report.txt';a.style.display='none';D.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);};
+   g('quick').onclick=()=>g('export').click();
+   g('listen').onchange=()=>{resetObservation();update();};
    let observedBuild=builds().join();
    D.addEventListener('visibilitychange',()=>{
+     if(D.hidden)resetObservation();
      if(D.hidden && playerSampling)stopPlayer('切換分頁，已取消本次取樣',false);
      if(!D.hidden)update();
    });
+   let retryAt=0;
    function renderLive(){
      if(D.hidden)return;
+     if(!playerProof&&!playerScan&&!playerCandidate&&!playerSampling&&g('listen').checked&&playerReady()&&Date.now()>retryAt&&(!D.getElementById('cover')||phase().coverHidden)){
+       retryAt=Date.now()+15000;findPlayer();
+     }
      const v=currentPlayer();
      if(playerProof&&!v&&!autoScan){
        const same=playerProof.build===builds()[0] && builds().length===1;
@@ -431,14 +480,20 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
        if(same && playerReady())findPlayer();
      }
      if(observedBuild!==builds().join()){observedBuild=builds().join();update();}
+     observeLive(v);
      if(g('panel').hidden)return;
+     const list=automatic.events;
+     const done=list.filter(e=>e.status==='complete');
+     const last=done.at(-1);
+     g('quick').disabled=!!playerSampling;
+     g('pulse').textContent=(prev?'自動觀察中':'暫停或等待定位')+' · 本頁保留扣魔 '+list.filter(e=>e.kind==='mpDrop').length+' 次，完整倒數 '+done.length+' 次'+(last?'｜最近未辨識倒數約 '+(last.durationMs/1000).toFixed(2)+' 秒':'');
      g('hp').textContent='HP '+(v?v.hp:'—');
      g('mp').textContent='MP '+(v?Math.round(v.mp):'—');
      g('atk').textContent='普攻 '+(v?v.attack.toFixed(2)+' 秒':'—');
      g('skill').textContent='候選計時 '+(v?v.skill.toFixed(2)+' 秒':'—');
    }
    D.body.append(host);update();
-   const timer=setInterval(renderLive,250);
+   const timer=setInterval(renderLive,100);
    W.addEventListener('pagehide',e=>{if(!e.persisted)clearInterval(timer);},{once:true});
  }
  if(D.body)mount();else D.addEventListener('DOMContentLoaded',mount,{once:true});
