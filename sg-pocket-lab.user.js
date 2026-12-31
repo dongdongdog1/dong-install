@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SG Pocket Lab
 // @namespace    sg-local-diagnostics
-// @version      0.6.2
+// @version      0.6.3
 // @description  獨立玩家定位、即時數值與 TXT 診斷
 // @match        https://summon-gorge.github.io/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
  'use strict';
- const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.6.2';
+ const W=window, D=document, origin='https://summon-gorge.github.io', VERSION='0.6.3';
  if(W.top!==W.self || location.origin!==origin) return;
  const marker=Symbol.for('sg.startup.observer.019');
  if(Object.prototype.hasOwnProperty.call(W,marker))return;
@@ -84,7 +84,7 @@
  arm();
 
  // This version has no game-memory setters, save, network, storage or game actions.
- const KNOWN_BUILDS=new Set(['c2b7a6e9','bdee0d39','fe6cd1a9']);
+ const KNOWN_BUILDS=new Set(['c2b7a6e9','bdee0d39','fe6cd1a9','3a3e0a87']);
  const scanBuild=id=>/^[a-f0-9]{1,16}$/i.test(id||'');
  function nextStep(){
    if(!memory)return '尚未連上遊戲，請重新整理';
@@ -225,7 +225,7 @@
        const layout={mpData:i*4+8},data=playerRead(layout,job.buffer);
        if(!data)continue;
        scanStats.player.full++;
-       job.matches.push({layout,data});if(job.matches.length>1){stopPlayer('多個玩家結構吻合，未選擇',true);return;}
+       job.matches.push({layout,data});if(job.matches.length>1){stopPlayer('至少兩組相似資料，無法確認角色',true);return;}
      }
      job.pos=end;
      if(end<job.end){playerStatus='玩家定位 '+Math.floor(end/job.end*100)+'%';ui.g('playerStatus').textContent=playerStatus;job.timer=setTimeout(()=>playerChunk(job),4);return;}
@@ -378,7 +378,13 @@
    }
    prev={owner:playerProof,mp:v.mp,skill:v.skill,time:now};
  }
- function makeReport(){return JSON.stringify({tool:'SG Pocket Lab',version:VERSION,origin,scope:'read-only',automatic,comparison:{catalogBuild:'3a3e0a87',basis:'rounded net MP drop, not verified casts or cooldowns',matches:compareDrops(automatic.events)},statistics:summarize(sessions),builds:builds(),sessions,scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
+ function compatibility(){
+   const ids=builds(),id=ids.length===1?ids[0]:null;
+   const hpRead=!id?'無法識別單一版本':!memory?'等待遊戲載入':playerScan?'定位中':currentPlayer()?'資料可讀，未測試鎖血':playerCandidate?'等待核對':playerStatus;
+   const legacy=['34280891','14120d9a'].includes(id);
+   return {build:id,hpRead,damage:!id?'版本未知':legacy?'舊版曾支援，未實測':'此版本未驗證',legacy,writeTested:false};
+ }
+ function makeReport(){return JSON.stringify({tool:'SG Pocket Lab',version:VERSION,origin,scope:'read-only',compatibility:compatibility(),automatic,comparison:{catalogBuild:'3a3e0a87',basis:'rounded net MP drop, not verified casts or cooldowns',matches:compareDrops(automatic.events)},statistics:summarize(sessions),builds:builds(),sessions,scanStats,live:currentPlayer(),oldBuilds:[...KNOWN_BUILDS],nextStep:nextStep(),injection,phase:phase(),state,counts:{...counts},restored:hooks.map(h=>({name:h.name,isOriginal:own(WA,h.name)===h.desc.value})),capturedBytes,currentBytes:bytes(),autoStatus,autoEvents,playerStatus,playerEvents,playerSummary,events:reportEvents},null,2);}
  function update(){
    if(!ui)return;
    const now=phase();
@@ -412,7 +418,7 @@ button,summary{min-height:40px}summary{padding:10px 0;color:#a9c4da}
 #step{display:block;color:#87ead2;margin:8px 0;font-size:13px}
 p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertical-align:middle}
 #halt{color:#ffadb6}#status{color:#b8cadb}
-#stats{white-space:pre-line;overflow-wrap:anywhere;color:#a5f3e1}input:not([type=checkbox]),select{font-size:16px;max-width:100%}#mark:enabled{color:#111;background:#ffd589}button{min-height:44px}#panel{padding-bottom:18px}</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Lab</button><section id="panel" hidden><b>SG Pocket Lab 0.6.2</b><p>保留最近 300 筆自動事件、20 組手動取樣。重新整理前請匯出。</p><label><input id="guest" type="checkbox" checked> 啟用唯讀觀察</label><p id="status"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p><label><input id="listen" type="checkbox" checked> 自動定位與記錄</label></p><p id="guess">等待扣魔</p><p>依 MP 淨下降四捨五入比對。間隔不是冷卻時間，候選不代表已辨識。</p><p id="pulse">等待玩家定位</p><button id="quick">匯出 TXT</button><details><summary>選用 · 手動標記技能</summary><p><input id="role" maxlength="24" placeholder="職業／元素（選填）"></p><p>取樣技能 <select id="target"><option>水爆術</option><option>怒濤連爆</option><option>藍色隕石</option><option>海神祝福</option><option>生命之泉</option><option>潮湧術</option><option>普攻對照</option><option>靜止對照</option><option>其他技能</option></select><input id="custom" maxlength="24" placeholder="技能名稱"></p>
+#stats{white-space:pre-line;overflow-wrap:anywhere;color:#a5f3e1}input:not([type=checkbox]),select{font-size:16px;max-width:100%}#mark:enabled{color:#111;background:#ffd589}button{min-height:44px}#panel{padding-bottom:18px}</style><div class="dock" id="dock"><button id="toggle" title="點擊開關；按住拖曳">SG · Lab</button><section id="panel" hidden><b>SG Pocket Lab 0.6.3</b><p>保留最近 300 筆自動事件、20 組手動取樣。重新整理前請匯出。</p><label><input id="guest" type="checkbox" checked> 啟用唯讀觀察</label><p id="status"></p><p id="compat" style="white-space:pre-line;color:#87ead2"></p><div id="live"><span id="hp">HP —</span><span id="mp">MP —</span><span id="atk">普攻 —</span><span id="skill">計時 —</span></div><b id="step"></b><div class="buttons"><button id="playerStart">自動定位玩家</button><button id="playerConfirm">HP／MP 吻合</button></div><p><label><input id="listen" type="checkbox" checked> 自動定位與記錄</label></p><p id="guess">等待扣魔</p><p>依 MP 淨下降四捨五入比對。間隔不是冷卻時間，候選不代表已辨識。</p><p id="pulse">等待玩家定位</p><button id="quick">匯出 TXT</button><details><summary>選用 · 手動標記技能</summary><p><input id="role" maxlength="24" placeholder="職業／元素（選填）"></p><p>取樣技能 <select id="target"><option>水爆術</option><option>怒濤連爆</option><option>藍色隕石</option><option>海神祝福</option><option>生命之泉</option><option>潮湧術</option><option>普攻對照</option><option>靜止對照</option><option>其他技能</option></select><input id="custom" maxlength="24" placeholder="技能名稱"></p>
 <p>手動選擇僅作紀錄。關閉自動戰鬥，取樣時只放一次，圖示亮起再按「已冷卻」。扣魔後才可標記。</p>
 <div class="buttons"><button id="mark">已冷卻</button><button id="playerSample">開始取樣 15 秒</button><button id="playerStop">停止</button></div></details><p id="playerStatus"></p><p id="summary"></p><details open><summary>技能統計 · 僅單次扣魔納入手動中位數</summary><p id="stats"></p><p>扣魔間隔包含等待時間，不代表技能冷卻。</p></details><div class="buttons"><button id="refresh">檢查連接</button><button id="reset">清除定位</button><button id="export">匯出 TXT</button></div><details><summary>選用診斷 · 金幣與等級</summary><div class="buttons"><button id="autoStart">自動定位角色</button><button id="autoConfirm">金幣／等級吻合</button><button id="autoStop">停止定位</button></div><p id="autoStatus"></p></details><details><summary>查看報告</summary><textarea id="report" readonly aria-label="診斷報告"></textarea></details></section></div>`;
    const g=k=>s.getElementById(k);ui={g};
@@ -498,6 +504,9 @@ p{margin:7px 0;font-size:13px}input[type=checkbox]{width:19px;height:19px;vertic
      if(observedBuild!==builds().join()){observedBuild=builds().join();update();}
      observeLive(v);
      if(g('panel').hidden)return;
+     const check=compatibility();
+     const message='HP 定位 · '+check.hpRead+'\n傷害倍率 · '+check.damage;
+     if(g('compat').textContent!==message)g('compat').textContent=message;
      const list=automatic.events;
      const done=list.filter(e=>e.status==='complete');
      const last=done.at(-1);
